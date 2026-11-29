@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import importlib.util
+import subprocess
 import sys
 from pathlib import Path
 
-_spec = importlib.util.spec_from_file_location(
-    "verify_konflux_image_go",
+_SCRIPT = (
     Path(__file__).resolve().parents[1]
     / ".claude"
     / "skills"
     / "sfa-cve-toolchain-verify"
-    / "verify-konflux-image-go.py",
+    / "verify-konflux-image-go.py"
+)
+
+_spec = importlib.util.spec_from_file_location(
+    "verify_konflux_image_go",
+    _SCRIPT,
 )
 _mod = importlib.util.module_from_spec(_spec)
 assert _spec.loader is not None
@@ -98,6 +103,79 @@ def test_fix_version_from_label_no_mce_default():
     assert _mod.fix_version_from_label("v2.11.5", "") is None
 
 
+def test_fix_version_from_label_rejects_non_allowlisted_stream():
+    # Substring "acm" must NOT classify an arbitrary stream as ACM (review: PR #44)
+    assert _mod.fix_version_from_label("v2.11.5", "not-acm") is None
+    assert _mod.fix_version_from_label("v2.11.5", "acm") is None
+    assert _mod.fix_version_from_label("v2.11.5", "mce-2.11.3") is None
+    assert _mod.fix_version_from_label("v2.11.5", "rhacm-latest") is None
+
+
+def test_normalize_stream_allowlist():
+    assert _mod.normalize_stream("[rhacm-2.16]") == "rhacm-2.16"
+    assert _mod.normalize_stream("  MCE-2.8  ") == "mce-2.8"
+    assert _mod.normalize_stream("acm-2.16") == "acm-2.16"
+    assert _mod.normalize_stream("not-acm") is None
+    assert _mod.normalize_stream("") is None
+    assert _mod.normalize_stream(None) is None
+
+
+def test_invalid_stream_error():
+    # Invalid explicit stream → error message naming the value (review: PR #44)
+    err = _mod.invalid_stream_error("not-acm")
+    assert err is not None
+    assert "not-acm" in err
+    assert "mce-X.Y" in err
+    # Custom context (from-json batch items)
+    err = _mod.invalid_stream_error("bogus", context="stream (from-json item 'x')")
+    assert err is not None
+    assert "from-json" in err
+    # Missing / blank / valid streams are not errors (missing stays optional)
+    assert _mod.invalid_stream_error(None) is None
+    assert _mod.invalid_stream_error("") is None
+    assert _mod.invalid_stream_error("   ") is None
+    assert _mod.invalid_stream_error("[MCE-2.11]") is None
+    assert _mod.invalid_stream_error("rhacm-2.16") is None
+
+
+def test_parse_stream_from_text():
+    assert _mod.parse_stream_from_text("[mce-2.8] ocm — CVE-2026-39821") == "mce-2.8"
+    assert _mod.parse_stream_from_text("[rhacm-2.16] work") == "rhacm-2.16"
+    assert _mod.parse_stream_from_text("no stream here") is None
+
+
+def test_resolve_stream_explicit():
+    stream, source = _mod.resolve_stream("mce-2.11", None)
+    assert stream == "mce-2.11"
+    assert source == "explicit"
+
+
+def test_resolve_stream_rejects_invalid_explicit():
+    stream, source = _mod.resolve_stream("not-acm", None)
+    assert stream is None
+    assert source == "invalid"
+
+    stream, source = _mod.resolve_stream("[MCE-2.11]", None)
+    assert stream == "mce-2.11"
+    assert source == "explicit"
+
+
+def test_inspect_image_labels_rejects_disallowed_ref():
+    result = _mod.inspect_image_labels("evil.example/x:deadbeef", stream="mce-2.11")
+    assert result["ok"] is False
+    assert "not allowed" in result["error"]
+
+
+def test_inspect_image_labels_requires_stream():
+    good = (
+        "quay.io/redhat-user-workloads/crt-redhat-acm-tenant/"
+        "work-mce-211:6031040741660bca3ae07df68240cae9c26af5c6"
+    )
+    result = _mod.inspect_image_labels(good, stream=None)
+    assert result["ok"] is False
+    assert "stream required" in result["error"]
+
+
 def test_validate_jira_issue_key_allowlist():
     assert _mod.validate_jira_issue_key("ACM-37547") == "ACM-37547"
     assert _mod.validate_jira_issue_key("acm-40097") == "ACM-40097"
@@ -150,3 +228,42 @@ def test_apply_arch_mismatch_no_op_when_archs_match():
     _mod.apply_arch_mismatch(result, "amd64", "amd64")
     assert result["ok"] is True
     assert "arch_warning" not in result
+
+
+def test_cli_rejects_invalid_explicit_stream_before_tools_or_resolution():
+    # Invalid --stream must fail fast (exit 2) in every mode, before the skopeo/go
+    # tool checks and before image resolution — so this needs no tools installed.
+    proc = subprocess.run(
+        [sys.executable, str(_SCRIPT), "--stream", "not-acm", "--image", "x"],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 2
+    assert "Invalid --stream 'not-acm'" in proc.stderr
+    assert "mce-X.Y" in proc.stderr
+
+
+def test_cli_accepts_valid_explicit_stream_past_stream_check():
+    # A valid --stream must pass the allow-list (it will fail later on missing
+    # tools/args, but never with "Invalid --stream").
+    proc = subprocess.run(
+        [sys.executable, str(_SCRIPT), "--stream", "[MCE-2.11]", "--image", "x"],
+        capture_output=True,
+        text=True,
+    )
+    assert "Invalid --stream" not in proc.stderr
+
+
+def test_cli_rejects_invalid_from_json_item_stream(tmp_path):
+    # Batch (--from-json) items are validated too, before tool checks, so a bad
+    # stream can never produce ok:true with fix_version:null (review: PR #44).
+    batch = tmp_path / "images.json"
+    batch.write_text('[{"image": "quay.io/redhat-user-workloads/x/y:deadbeef", "stream": "not-acm"}]')
+    proc = subprocess.run(
+        [sys.executable, str(_SCRIPT), "--from-json", str(batch)],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 2
+    assert "Invalid stream" in proc.stderr
+    assert "not-acm" in proc.stderr

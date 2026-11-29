@@ -667,30 +667,38 @@ the run summary as human follow-ups.
 
 ### 6.5 Close vulnerability issues when fix PR is merged
 
-Run after §6.4. Query **In Progress** vulnerability issues only (tickets with an active
-fix in flight). Non-interactive — do not ask the user.
+Run after §6.4. Query open issues with an active fix in flight, **including
+intermediate statuses** — a prior run whose Close transition failed partway can leave
+an issue in Review / Testing / Resolved, and those must be recovered, not skipped.
+Non-interactive — do not ask the user.
 
 **JQL (MCP `search_issues`):**
 
 ```jql
-project = ACM AND issuetype = Vulnerability AND component = "Server Foundation" AND labels = Security AND status = "In Progress"
+project = ACM AND issuetype = Vulnerability AND component = "Server Foundation" AND labels = Security AND status in ("In Progress", "Review", "Testing", "Resolved")
 ```
 
 If `instruction_prompt` names a CVE, append `AND summary ~ "CVE-YYYY-NNNNN"`.
 
-For each **In Progress** issue:
+For each issue:
 
-1. **Skip unless still In Progress** — if MCP `get_issue` status is **Closed** or **Done**,
-   do not close or record a closure row.
+1. **Skip unless still open** — if MCP `get_issue` status is **Closed** or **Done**,
+   do not close or record a closure row. Issues in Review / Testing / Resolved are
+   candidates for **transition recovery** (step 2), not skips.
 
-2. **Skip if already closed this run previously** — agent-signed comment contains
-   `CVE Remediation: PR merged` and `_— server-foundation-agent_` unless
-   `FORCE_REANALYSIS`.
+2. **Recover partially-closed issues** — an agent-signed comment containing
+   `CVE Remediation: PR merged` means a prior run got as far as commenting but the
+   transition may have failed. Do **not** skip on the comment alone. Instead:
+   - Re-read the issue: if Fix Version is already set and matches the derived value,
+     skip `update_issue`; if missing or different, re-set it from step 5 evidence.
+   - Do not re-post the comment unless `FORCE_REANALYSIS`.
+   - Resume at the transition (step 6) and record the outcome normally — a recovery
+     that reaches **Closed** this run counts as `closed_this_run: true`.
 
    > **Note:** A `Fix Merged:` comment alone is **not** a skip — that comment may have
    > been posted when the PR merged without a successful Jira transition (or the issue
-   > was reopened). If status is still **In Progress** and `gh` confirms `MERGED`,
-   > proceed to close and record `closed_this_run: true`.
+   > was reopened). If `gh` confirms `MERGED`, proceed to close and record
+   > `closed_this_run: true`.
 
 3. **Discover linked fix PR(s)** (try in order; verify every URL with `gh`):
    - MCP `get_issue` — development / `git_pull_requests` URLs
@@ -703,22 +711,70 @@ For each **In Progress** issue:
      ```
      Pick the PR whose `baseRefName` matches the issue target branch
 
-4. **Verify merge** — `gh pr view <url> --json state,mergedAt,url` — proceed **only**
-   when `state` is `MERGED`
+4. **Verify merge** — capture merge metadata with `gh`:
 
-5. **Record then close (order mandatory):**
-   - **First** append to `remediation.json` with `closed_this_run: true` (and mirror in
-     `run_meta.json` → `jira_closed_this_run` — see §6.6). Slack *Closed this run*
-     reports **only** rows with `closed_this_run: true` from this run.
+   ```bash
+   gh pr view <url> --json state,mergedAt,url,mergeCommit,baseRefName
+   ```
+
+   Proceed **only** when `state` is `MERGED`. Record `mergeCommit.oid` as the Konflux
+   image tag revision (merge commit SHA).
+
+5. **Resolve Fix Version (required before Close)** — map the issue to Konflux image metadata
+   (same mapping as toolchain verify):
+
+   - `pscomponent` + stream from issue summary/labels → `repo`, `branch`, `dockerfile` via
+     `map-image-to-dockerfile.py` (must match the merged PR's `baseRefName`)
+   - Stream from summary bracket (`[mce-2.8]` → `mce-2.8`) — required for ACM vs MCE
+     Fix Version naming
+
+   ```bash
+   python3 .claude/skills/sfa-cve-toolchain-verify/verify-konflux-image-go.py \
+     --fix-version-only \
+     --repo stolostron/ocm --branch backplane-2.8 \
+     --dockerfile build/Dockerfile.work.rhtap \
+     --revision <merge_commit_sha> \
+     --stream mce-2.8 \
+     --issue-key ACM-35352
+   ```
+
+   The helper reads the Konflux image `version` label (e.g. `v2.8.10`) and maps it with
+   the stream to Jira Fix Version (e.g. `MCE 2.8.10`). Same rules as
+   [sfa-cve-toolchain-verify](../.claude/skills/sfa-cve-toolchain-verify/SKILL.md) Step 4.
+
+   | Result | Action |
+   |--------|--------|
+   | `ok: true`, `fix_version` set | Proceed to step 6 |
+   | Image missing on Quay (PipelineRun still running) | MCP `add_comment` "waiting for Konflux image after merge"; record `action: failed`; **do not Close** |
+   | `fix_version: null` (missing label or unrecognized stream) | MCP `add_comment` with evidence; record `action: failed`; **do not Close** — do not guess MCE/ACM |
+
+6. **Close then record (order mandatory):**
+
+   Jira **rejects Close without Fix Version** — set Fix Version **before** transitioning.
+   `closed_this_run: true` means "Jira confirmed Closed this run" — **never** write it
+   before the issue actually reaches Closed, or Slack reports a closure that never
+   happened.
+
+   - MCP `update_issue` with `fix_versions: ["MCE 2.8.10"]` (exact name from step 5).
+     If it fails, append the `remediation.json` row with `closed_this_run: false` and
+     `action: failed` (include the error); **do not Close**.
    - MCP `add_comment` (wiki markup):
      - `CVE Remediation: PR merged`
      - Merged PR URL and `mergedAt`
-     - One-line fix summary (repo, branch, version bump)
+     - Konflux image + `product_ver` label + derived Fix Version
+     - One-line fix summary (repo, branch, module bump)
      - Footer `_— server-foundation-agent_`
    - MCP `transition_issue` toward **Closed** (multi-step OK):
-     - Shortest path from **In Progress** through Review / Testing / Resolved to **Closed**
-     - If a transition fails, record `action: failed` with error; do **not** retry blindly
-     - If transition succeeds, ensure the row has `closed_this_run: true`
+     - Shortest path from the **current** status (In Progress for fresh closes;
+       Review / Testing / Resolved for recovered issues) to **Closed**
+     - If a transition fails, append the row with `closed_this_run: false` and
+       `action: failed` (include the error); do **not** retry blindly
+   - **Confirm Closed** — re-read the issue (MCP `get_issue` / search by key) and verify
+     `status` is **Closed** **and** `fix_versions` contains the expected value.
+   - **Only after confirmation** append to `remediation.json` with `closed_this_run: true`,
+     `fix_version`, `product_ver`, `image`, and `merge_commit` (and mirror in
+     `run_meta.json` → `jira_closed_this_run` — see §6.6). Slack *Closed this run*
+     reports **only** rows with `closed_this_run: true` from this run.
    - Example `remediation.json` row:
      ```json
      {
@@ -731,21 +787,27 @@ For each **In Progress** issue:
        "pr_url": "https://github.com/stolostron/ocm/pull/767",
        "pr_state": "MERGED",
        "merged_at": "2026-06-22T20:19:32Z",
+       "merge_commit": "abc123…",
+       "image": "quay.io/redhat-user-workloads/crt-redhat-acm-tenant/work-mce-28:abc123…",
+       "product_ver": "v2.8.10",
+       "fix_version": "MCE 2.8.10",
        "notes": "ocm#767 merged: golang.org/x/net v0.53.0 → v0.56.0 on backplane-2.8"
      }
      ```
 
 When one merged PR covers multiple vulnerability issues (listed in the PR body), **close
 and record `closed_merged_pr` with `closed_this_run: true` for every linked issue still
-In Progress** — not only the first. Parse `ACM-xxxxx` keys from the merged PR
-description. **Do not** record or close issues already **Closed**/**Done**, or already
-bearing a `CVE Remediation: PR merged` agent comment.
+open (In Progress / Review / Testing / Resolved)** — not only the first. Parse
+`ACM-xxxxx` keys from the merged PR description. **Do not** record or close issues
+already **Closed**/**Done**; an existing `CVE Remediation: PR merged` agent comment on
+an open issue means *recover the transition* (step 2), not skip.
 
 **Guardrails:**
 
 - Close **only** when `gh` confirms `MERGED` for a PR that fixes this issue's
-  repo/branch/CVE
+  repo/branch/CVE **and** step 5 yields a non-null `fix_version`
 - Do **not** close on open/draft PRs, unmerged closed PRs, or branch version alone
+- Do **not** close without Fix Version — Jira may revert or block the transition
 - Do **not** close ✅ Not Vulnerable issues automatically (§6.3) — only ❌/⚠️ with merged
   fix PR, or §6.2 Not Applicable
 
@@ -898,8 +960,9 @@ Report in session output:
 - Use curl REST for comments on vulnerability issues
 - Mark draft PRs ready for review or merge them
 - Close vulnerability issues unless: (a) **Not Applicable** with evidence (§6.2),
-  (b) linked fix PR is **MERGED** per `gh` (§6.5), or (c) toolchain verify with
-  `go version -m` ≥ `min_go` + Fix Version (§6.0 / `sfa-cve-toolchain-verify`)
+  (b) linked fix PR is **MERGED** per `gh` **and** Fix Version resolved from Konflux image
+  (§6.5), or (c) toolchain verify with `go version -m` ≥ `min_go` + Fix Version
+  (§6.0 / `sfa-cve-toolchain-verify`)
 - Open more than one PR per `(repo, branch, CVE)` per run
 - Hand-craft a Slack digest that omits clickable `https://github.com/.../pull/N` URLs
   (always use `generate_slack_payload.py` + `send_to_slack.sh` / MCP `send_payload`)
