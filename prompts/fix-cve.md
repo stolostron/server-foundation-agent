@@ -3,7 +3,8 @@
 Monitor Server Foundation ProsSec vulnerability issues, **classify each CVE as Go
 toolchain/stdlib vs module**, generate the CVE **summary/inventory** (repos + issue
 table — keep), post findings to Jira **Vulnerability** issues (do **not** create
-per-CVE tracking Tasks), open **draft PRs** for module CVEs, trigger **Konflux
+per-CVE tracking Tasks), open **ready-for-review PRs** for module CVEs (with an
+automatic `/ok-to-test` comment to start Prow CI), trigger **Konflux
 rebuilds** for toolchain CVEs, and **close** vulnerability issues classified as Not
 Applicable (or after verified rebuild / merged PR).
 
@@ -37,7 +38,8 @@ required (REST often returns 404 on ProsSec issues).
 | `repos/` | Read-only reference (`./repos/sync-repos.sh`) |
 | `workspace/` | Writable worktrees for CVE fixes (`sfa-workspace-clone` skill) |
 
-**GitHub:** `gh` for draft PRs. Commits: Conventional Commits + `Signed-off-by` +
+**GitHub:** `gh` for CVE fix PRs — created **ready for review** (never draft), with an
+automatic `/ok-to-test` comment (see Phase 6.4 step 7). Commits: Conventional Commits + `Signed-off-by` +
 `Co-authored-by: server-foundation-agent <sfa-bot@redhat.com>`. After PR create, add
 labels `sfa-assisted` and `acknowledge-security-fixes-only` when they exist on the
 target repo (see `prompts/_sfa-conventions.md` and Phase 6.4 step 7).
@@ -89,7 +91,7 @@ post comments only on issues missing the signature (do not duplicate on already-
 issues).
 
 **Dedup does NOT skip Phase 6 remediation.** CVEs that already have analysis still need
-draft PRs, Not Applicable closes, and merged-PR closes when open vulnerability issues
+fix PRs, Not Applicable closes, and merged-PR closes when open vulnerability issues
 remain. Put analysis-skipped CVE IDs in `.output/cve-analysis/cve_remediate.json` (see
 Phase 2) and still run Phase 6 for them.
 
@@ -120,7 +122,7 @@ Collect → Group by CVE → Classify (toolchain vs module) → CVE summary (no 
   → Deep analysis → Jira comments (Vulnerability only) → Remediation → Slack → Summary
 ```
 
-**Critical:** classify remediation path **before** deep module analysis or draft PRs.
+**Critical:** classify remediation path **before** deep module analysis or fix PRs.
 Do not open `go.mod` bump PRs for toolchain/stdlib CVEs.
 **Stop only** creating per-CVE tracking Tasks; **keep** the CVE summary content,
 analysis, Vulnerability comments, remediation, and Slack.
@@ -170,7 +172,7 @@ analysis, Vulnerability comments, remediation, and Slack.
 ## Phase 2.5: Classify remediation path (REQUIRED)
 
 For **every** CVE in `cve_to_process.json`, classify **before** Phase 4 module deep
-analysis or Phase 6 draft PRs.
+analysis or Phase 6 fix PRs.
 
 Write `.output/cve-analysis/classification-{cve_id}.json`:
 
@@ -217,8 +219,8 @@ Do **not** use “majority of signals” heuristics — follow the table above.
 
 | `path` | Phases 3–5 | Phase 6 |
 |--------|------------|---------|
-| `toolchain` | CVE summary + short analysis comment on each Vulnerability (toolchain, `min_go`, no `go get`) | §6.0 Konflux rebuild (`sfa-cve-toolchain`); skip §6.4 draft PRs |
-| `module` | CVE summary + full deep analysis as today | §6.2–§6.5 (Not Applicable / already fixed / draft PR / close on merge) |
+| `toolchain` | CVE summary + short analysis comment on each Vulnerability (toolchain, `min_go`, no `go get`) | §6.0 Konflux rebuild (`sfa-cve-toolchain`); skip §6.4 fix PRs |
+| `module` | CVE summary + full deep analysis as today | §6.2–§6.5 (Not Applicable / already fixed / fix PR / close on merge) |
 
 ## Phase 3: CVE summary (no tracking Task)
 
@@ -275,7 +277,7 @@ no primary module path, update classification to `toolchain` before continuing.
 `mkdir -p`). OpenCode rejects `external_directory (/tmp/*)`; never `cd /tmp` or
 `git clone` into `/tmp`.
 
-For writable CVE *fix* worktrees (draft PRs), use `sfa-workspace-clone` → `workspace/`
+For writable CVE *fix* worktrees (fix PRs), use `sfa-workspace-clone` → `workspace/`
 instead of this analysis clone tree.
 
 **Repositories** — derive from vulnerability issues for this CVE (via script output
@@ -343,7 +345,7 @@ Run after Phase 5 (or after Phase 2 when every CVE was analysis-dedup'd) unless
 `SKIP_REMEDIATION` is set. Non-interactive — do not ask the user.
 
 **Scope:** remediate **every** CVE in `cve_remediate.json`, not only `cve_to_process.json`.
-Do **not** list draft PRs as “human follow-up” when §6.4 can open them this run.
+Do **not** list fix PRs as “human follow-up” when §6.4 can open them this run.
 Dedup of analysis is not a reason to skip opening PRs or closing Not Applicable /
 merged-PR issues.
 
@@ -433,11 +435,11 @@ When a row has `pr_url`, also record live GitHub fields from `gh pr view` (see P
 state helpers below): `pr_state` (`OPEN` / `MERGED` / `CLOSED`), `is_draft`, `merged_at`.
 Phase 7 re-fetches these fields before Slack; stale merged PRs must not appear as drafts.
 
-### 6.0 Toolchain CVEs → Konflux rebuild (not draft PRs)
+### 6.0 Toolchain CVEs → Konflux rebuild (not module bump PRs)
 
 When `classification-{cve_id}.json` has `"path": "toolchain"`:
 
-1. **Do not** open `go.mod` / vendor bump PRs (close any mistaken open draft for this
+1. **Do not** open `go.mod` / vendor bump PRs (close any mistaken open module bump for this
    CVE with a comment pointing at toolchain remediation).
 2. Map images → `(repo, branch)` rebuild groups via `map-image-to-dockerfile.py`.
 3. **Latest-image pre-check (required before rebuild):** For each open Vulnerability, run
@@ -481,11 +483,11 @@ For each CVE in `cve_remediate.json`, map each **active** vulnerability issue to
   (when analysis was dedup'd this run)
 
 **Group fixes:** toolchain → one `/retest branch:<branch>` per `(repo, branch)`; module → one
-draft PR per `(repo, branch, CVE)`. Link all related vulnerability issue keys in
+fix PR per `(repo, branch, CVE)`. Link all related vulnerability issue keys in
 comments.
 
-Then execute §6.2–§6.5 for those groups. Prefer opening draft PRs (§6.4) over writing
-“Draft PRs needed” in the summary.
+Then execute §6.2–§6.5 for those groups. Prefer opening fix PRs (§6.4) over writing
+“Fix PRs needed” in the summary.
 
 ### 6.2 Not Applicable → close Jira (VEX disposition)
 
@@ -547,7 +549,7 @@ When classification is **✅ Not Vulnerable** (installed version ≥ fix version
 - Record `action: skipped_already_fixed` in `remediation.json`
 - Do **not** close automatically (human/QE may still want scan ticket cleanup)
 
-### 6.4 Vulnerable / Potentially Vulnerable → draft PR (module path only)
+### 6.4 Vulnerable / Potentially Vulnerable → fix PR ready for review (module path only)
 
 **Skip this section when classification is `toolchain`** (use §6.0).
 
@@ -566,12 +568,13 @@ gh pr view <number> --repo <org/repo> --json state,isDraft,mergedAt,url,title
 ```
 
 - If `state` is `MERGED` → record `action: pr_merged` (not `skipped_existing_pr`);
-  include `merged_at`; do **not** list as needing draft/approval follow-up
+  include `merged_at`; do **not** list as needing review/approval follow-up
 - If `state` is `CLOSED` (unmerged) → record `action: pr_closed`; open a new PR if still
   vulnerable
-- If `state` is `OPEN` and `isDraft` is `true` → `skipped_existing_pr` or `pr_opened`
+- If `state` is `OPEN` and `isDraft` is `true` (legacy draft PR) → `skipped_existing_pr`
+  or `pr_opened`; mark "make ready for review" as a human follow-up
 - If `state` is `OPEN` and `isDraft` is `false` → same actions; Slack reports as
-  *ready for review*, not draft
+  *ready for review*
 
 1. **Dedup PR:** use `gh pr list --state open` on the repo with title containing
    `{cve_id}`; verify with `gh pr view --json state,isDraft,mergedAt`. Do **not** treat
@@ -620,9 +623,9 @@ gh pr view <number> --repo <org/repo> --json state,isDraft,mergedAt,url,title
    )"
    git push origin HEAD
    ```
-7. **Draft PR:**
+7. **PR (ready for review) + `/ok-to-test`:**
    ```bash
-   gh pr create --draft --repo <org/repo> \
+   gh pr create --repo <org/repo> \
      --title "<CVE-ID>: bump <module> on <branch>" \
      --body "$(cat <<'EOF'
    ## CVE
@@ -646,19 +649,29 @@ gh pr view <number> --repo <org/repo> --json state,isDraft,mergedAt,url,title
    gh pr edit <PR-NUMBER> --repo <org/repo> \
      --add-label "sfa-assisted" \
      --add-label "acknowledge-security-fixes-only"
-   gh pr view <PR-NUMBER> --repo <org/repo> --json state,isDraft,mergedAt,url,title
+   # Start Prow CI — bot PRs get needs-ok-to-test until /ok-to-test is posted
+   gh pr comment <PR-NUMBER> --repo <org/repo> --body "/ok-to-test"
+   gh pr view <PR-NUMBER> --repo <org/repo> --json state,isDraft,mergedAt,url,title,labels
    ```
+   CVE fix PRs are created **ready for review** — do **not** pass `--draft`. Immediately
+   after creating the PR and adding labels, comment **`/ok-to-test`** once to start Prow
+   CI, then verify with `gh pr view` that the `needs-ok-to-test` label was removed.
+   Prow honors `/ok-to-test` only from trusted org members (or apps trusted by the prow
+   config). If `needs-ok-to-test` is still present on the re-check, the bot comment was
+   not accepted — record it as a human follow-up ("comment `/ok-to-test`") in the run
+   summary and remediation notes; do **not** re-comment.
    `acknowledge-security-fixes-only` is required for Tide auto-merge on stolostron
    backplane/release branches (see `release` prow tide config). If either label is
-   undefined on the target repo, note which failed in the run summary; the draft PR is
+   undefined on the target repo, note which failed in the run summary; the PR is
    still valid.
 8. **Jira updates** for each linked vulnerability issue:
    - MCP `add_comment` with PR URL, fix summary, and signature footer
    - MCP `update_issue` — set `git_pull_requests` to the PR URL when the field is
      supported (best effort); re-verify with `gh pr view` on later runs — merged PRs in
      Jira must not block new fixes
-   - Leave status at **In Progress** after opening a draft PR — do **not** transition to
-     Review (humans move to Review after marking the PR ready for review)
+   - Leave status at **In Progress** after opening the PR — do **not** transition to
+     Review yourself (humans may move it to Review after approving; §6.5 still finds
+     and closes issues in Review / Testing / Resolved)
 9. Record `action: pr_opened` with `pr_url`, `pr_state`, `is_draft`, and `merged_at` in
     `remediation.json`
 
@@ -928,16 +941,16 @@ Report in session output:
 - Vulnerability issues found / CVEs grouped / CVEs analysis-skipped (dedup) vs remediated
 - Deep analyses completed (this run)
 - Jira comments posted (per Vulnerability issue counts)
-- **Remediation:** PRs by state (draft / ready / merged; table: PR URL, repo, branch,
-  linked keys) — include PRs opened this run for analysis-dedup'd CVEs
+- **Remediation:** PRs by state (ready / merged / draft — legacy; table: PR URL, repo,
+  branch, linked keys) — include PRs opened this run for analysis-dedup'd CVEs
 - **Remediation:** vulnerability issues closed as Not Applicable (table: key, rationale)
 - **Remediation:** vulnerability issues closed because fix PR merged (table: key, PR URL)
 - Remediation skipped / failed counts from `remediation.json`
 - **Slack:** sent / skipped / failed (with reason)
 - Failures (assignee, MCP, clone, missing branches, PR push, Jira transition)
 - Recommended human follow-ups **only** for work the agent cannot do (Go toolchain /
-  Dockerfile bumps, mark PRs ready, `/ok-to-test`) — **not** for draft dependency PRs
-  that §6.4 should have opened
+  Dockerfile bumps, `/ok-to-test` when the bot comment did not clear `needs-ok-to-test`,
+  review/approve) — **not** for dependency PRs that §6.4 should have opened
 
 ## instruction_prompt overrides
 
@@ -958,7 +971,8 @@ Report in session output:
 - Skip Phase 7 when `SLACK_WEBHOOK_URL` is set (unless `SKIP_SLACK`)
 - Create per-CVE summary/tracking Tasks (`CVE-… (N issues, M repos)`)
 - Use curl REST for comments on vulnerability issues
-- Mark draft PRs ready for review or merge them
+- Create CVE fix PRs as drafts (always ready for review) — and never approve or
+  merge PRs (humans approve; Tide merges with `acknowledge-security-fixes-only`)
 - Close vulnerability issues unless: (a) **Not Applicable** with evidence (§6.2),
   (b) linked fix PR is **MERGED** per `gh` **and** Fix Version resolved from Konflux image
   (§6.5), or (c) toolchain verify with `go version -m` ≥ `min_go` + Fix Version
@@ -972,6 +986,6 @@ Report in session output:
 - Recommend bumping an indirect module (e.g. `golang.org/x/net`) when the advisory is
   dual-fixed via stdlib and the component does not import the vulnerable package path
 - Skip Phase 6 for a CVE because analysis was dedup'd — remediating open ❌ / ⚠️
-  issues (draft PRs) and closing ➖ / merged-PR issues is still required
-- Report “Draft PRs needed” for dependency bumps as the only outcome when §6.4 was
+  issues (fix PRs) and closing ➖ / merged-PR issues is still required
+- Report “Fix PRs needed” for dependency bumps as the only outcome when §6.4 was
   not attempted this run
